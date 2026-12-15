@@ -4,22 +4,29 @@ Lee el CSV de Kaggle, lo limpia y lo carga en SQLite con índices.
 Script de una sola ejecución — no forma parte del agent loop.
 
 Uso:
-    python src/ingestion/load_dataset.py
-    python src/ingestion/load_dataset.py --csv data/raw/mi_archivo.csv
+    python src/ingestion/load_dataset.py --db data/db/catalog.db
+    python src/ingestion/load_dataset.py --csv data/raw/mi_archivo.csv --db data/db/nuevo.db
     python src/ingestion/load_dataset.py --verify-only
 """
 
-import sqlite3
 import argparse
+import sqlite3
 import sys
-import os
+from collections import Counter
+from contextlib import closing
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pandas as pd
+from pydantic import ValidationError
 from rich.console import Console
+from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.table import Table
-from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn
-from rich import print as rprint
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from src.schemas.models import CatalogTrack
 
 console = Console()
 
@@ -33,15 +40,12 @@ DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "db" / "tracks.db"
 
 # Columnas que necesita el agente (subset del dataset de Kaggle)
 REQUIRED_COLUMNS = [
-    "track_name", "artists", "track_genre",
+    "track_id", "duration_ms", "track_name", "artists", "track_genre",
     "valence", "energy", "danceability",
     "acousticness", "instrumentalness", "tempo", "popularity"
 ]
 
-# Mapeo de nombres de columnas del CSV de Kaggle a los nombres internos
-COLUMN_RENAME_MAP = {
-    "artists": "artist",
-}
+EXTRA_FEATURES = ("danceability", "acousticness", "instrumentalness")
 
 # Géneros a normalizar: reemplazos conocidos
 GENRE_NORMALIZATIONS = {
@@ -80,7 +84,7 @@ def load_csv(csv_path: Path) -> pd.DataFrame:
         console=console,
     ) as progress:
         task = progress.add_task("Cargando CSV...", total=None)
-        df = pd.read_csv(csv_path, low_memory=False)
+        df = pd.read_csv(csv_path, dtype=str, keep_default_na=False)
         progress.update(task, description=f"CSV cargado: {len(df):,} filas")
 
     console.print(f"[green]✓[/green] {len(df):,} registros cargados")
@@ -93,7 +97,7 @@ def load_csv(csv_path: Path) -> pd.DataFrame:
         console.print("[yellow]Verifica que estás usando el dataset correcto de Kaggle.[/yellow]")
         sys.exit(1)
 
-    console.print(f"[green]✓[/green] Todas las columnas requeridas presentes\n")
+    console.print("[green]✓[/green] Todas las columnas requeridas presentes\n")
     return df
 
 
@@ -102,77 +106,67 @@ def load_csv(csv_path: Path) -> pd.DataFrame:
 # ─────────────────────────────────────────────
 
 def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Limpia y normaliza el DataFrame.
-    - Filtra solo las columnas necesarias
-    - Renombra columnas
-    - Dropea nulls en columnas críticas
-    - Normaliza géneros
-    - Filtra rangos válidos de audio features
-    """
+    """Valida cada fila antes de agrupar grabaciones y sus géneros."""
     console.rule("[bold blue]PASO 2 — Limpieza de datos[/bold blue]")
-    initial_count = len(df)
-
-    # Filtrar solo columnas necesarias
     df = df[REQUIRED_COLUMNS].copy()
+    for col in ("valence", "energy", "tempo", "popularity", *EXTRA_FEATURES):
+        df[col] = pd.to_numeric(df[col], errors="coerce").astype(float)
 
-    # Renombrar columnas
-    df = df.rename(columns=COLUMN_RENAME_MAP)
+    df["track_genre"] = (
+        df["track_genre"].astype("string").str.strip().str.lower().replace(GENRE_NORMALIZATIONS)
+    )
+    tracks = {}
+    rejected = Counter()
+    for row in df.itertuples(index=False):
+        extras = {key: getattr(row, key) for key in EXTRA_FEATURES}
+        invalid = [key for key, value in extras.items() if not 0 <= value <= 1]
+        if not 0 <= row.popularity <= 100 or row.popularity % 1:
+            invalid.append("popularity")
 
-    # Drop nulls en columnas críticas
-    critical_cols = ["track_name", "artist", "valence", "energy", "tempo", "track_genre"]
-    before_drop = len(df)
-    df = df.dropna(subset=critical_cols)
-    dropped_nulls = before_drop - len(df)
-    console.print(f"[green]✓[/green] Nulls removidos: {dropped_nulls:,} filas")
+        duration = row.duration_ms
+        if isinstance(duration, str):
+            duration = duration.strip()
+        if (
+            isinstance(duration, str) and duration.isdecimal() and len(duration) <= 19
+        ) or (isinstance(duration, float) and duration.is_integer()):
+            duration = int(duration)
+        if isinstance(duration, int) and duration > 2**63 - 1:
+            invalid.append("duration_ms")
+        spotify_id = row.track_id.strip() if isinstance(row.track_id, str) else ""
+        try:
+            track = CatalogTrack(
+                schema_version=1, source="dataset", track_id=f"spotify:{spotify_id}",
+                spotify_id=spotify_id, track_name=row.track_name, artist=row.artists,
+                genre=row.track_genre, duration_ms=duration, valence=row.valence,
+                energy=row.energy, tempo=row.tempo,
+            )
+        except ValidationError as exc:
+            invalid.extend(err["loc"][0] if err["loc"] else "track_id" for err in exc.errors())
+        if invalid:
+            rejected[", ".join(sorted(set(invalid)))] += 1
+            continue
 
-    # Convertir tipos numéricos
-    float_cols = ["valence", "energy", "danceability", "acousticness", "instrumentalness"]
-    for col in float_cols:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
+        if track.track_id not in tracks:
+            tracks[track.track_id] = {
+                **track.model_dump(exclude={"genre"}), **extras,
+                "popularity": int(row.popularity), "genres": {track.genre},
+            }
+        else:
+            record = tracks[track.track_id]
+            record["genres"].add(track.genre)
+            record["popularity"] = max(record["popularity"], int(row.popularity))
 
-    df["tempo"] = pd.to_numeric(df["tempo"], errors="coerce")
-    df["popularity"] = pd.to_numeric(df["popularity"], errors="coerce").fillna(0).astype(int)
+    for record in tracks.values():
+        record["genres"] = sorted(record["genres"])
+        record["track_genre"] = record["genres"][0]  # Compatibilidad con las consultas actuales.
 
-    # Filtrar rangos válidos de audio features (0.0 a 1.0)
-    before_range = len(df)
-    for col in float_cols:
-        df = df[(df[col] >= 0.0) & (df[col] <= 1.0)]
-    df = df[df["tempo"] > 0]
-    dropped_range = before_range - len(df)
-    console.print(f"[green]✓[/green] Filas con rangos inválidos removidas: {dropped_range:,}")
-
-    # Drop nulls generados por conversión
-    df = df.dropna()
-
-    # Normalizar géneros
-    df["track_genre"] = df["track_genre"].str.lower().str.strip()
-    df["track_genre"] = df["track_genre"].replace(GENRE_NORMALIZATIONS)
-    genre_count = df["track_genre"].nunique()
-    console.print(f"[green]✓[/green] Géneros únicos después de normalización: {genre_count}")
-
-    # Generar track_id único
-    df = df.reset_index(drop=True)
-    df.insert(0, "track_id", ["track_" + str(i).zfill(6) for i in df.index])
-
-    # Limpiar strings
-    df["track_name"] = df["track_name"].str.strip()
-    df["artist"] = df["artist"].str.strip()
-
-    # Eliminar duplicados exactos (mismo track_name + artist)
-    before_dedup = len(df)
-    df = df.drop_duplicates(subset=["track_name", "artist"], keep="first")
-    dropped_dedup = before_dedup - len(df)
-    console.print(f"[green]✓[/green] Duplicados removidos: {dropped_dedup:,}")
-
-    final_count = len(df)
-    console.print(f"\n[bold green]Resumen de limpieza:[/bold green]")
-    console.print(f"  Registros originales : {initial_count:>8,}")
-    console.print(f"  Registros finales    : {final_count:>8,}")
-    console.print(f"  Removidos (total)    : {initial_count - final_count:>8,}")
-    console.print(f"  Tasa de retención    : {final_count/initial_count:.1%}\n")
-
-    return df
+    discarded = sum(rejected.values())
+    console.print(f"Filas rechazadas: {discarded:,}")
+    for fields, count in rejected.most_common():
+        console.print(f"  Campos inválidos ({fields}): {count:,}")
+    console.print(f"Filas agrupadas por ID: {len(df) - discarded - len(tracks):,}")
+    console.print(f"Grabaciones únicas: {len(tracks):,}")
+    return pd.DataFrame.from_records(list(tracks.values()))
 
 
 # ─────────────────────────────────────────────
@@ -180,56 +174,59 @@ def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
 # ─────────────────────────────────────────────
 
 def load_to_sqlite(df: pd.DataFrame, db_path: Path) -> None:
-    """
-    Carga el DataFrame en SQLite y crea índices para queries rápidas.
-    Los índices en valence, energy y tempo son críticos
-    para el rendimiento de las queries BETWEEN en 600k rows.
-    """
+    """Publica un catálogo completo en una ruta nueva, sin sustituir bases existentes."""
     console.rule("[bold blue]PASO 3 — Carga en SQLite[/bold blue]")
-
-    # Crear directorio si no existe
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-
-    # Si la DB ya existe, advertir y sobreescribir
     if db_path.exists():
-        console.print(f"[yellow]⚠️  DB existente detectada — será sobreescrita[/yellow]")
-        db_path.unlink()
+        raise FileExistsError(f"Ya existe {db_path}. Indica una ruta nueva con --db.")
+    if df.empty:
+        raise ValueError("No hay grabaciones válidas para importar")
 
-    console.print(f"[green]✓[/green] Creando DB en {db_path}...")
-
-    conn = sqlite3.connect(db_path)
-
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[progress.description]{task.description}"),
-        BarColumn(),
-        console=console,
-    ) as progress:
-        task = progress.add_task("Cargando datos...", total=None)
-
-        # Cargar datos
-        df.to_sql("tracks", conn, if_exists="replace", index=False)
-        progress.update(task, description=f"{len(df):,} tracks cargados en SQLite")
-
-    # Crear índices — crítico para rendimiento
-    console.print("[green]✓[/green] Creando índices...")
-    indexes = [
-        ("idx_valence", "CREATE INDEX IF NOT EXISTS idx_valence ON tracks(valence)"),
-        ("idx_energy", "CREATE INDEX IF NOT EXISTS idx_energy ON tracks(energy)"),
-        ("idx_tempo", "CREATE INDEX IF NOT EXISTS idx_tempo ON tracks(tempo)"),
-        ("idx_genre", "CREATE INDEX IF NOT EXISTS idx_genre ON tracks(track_genre)"),
-        ("idx_acousticness", "CREATE INDEX IF NOT EXISTS idx_acousticness ON tracks(acousticness)"),
-        ("idx_danceability", "CREATE INDEX IF NOT EXISTS idx_danceability ON tracks(danceability)"),
-        # Índice compuesto para las queries más comunes del agente
-        ("idx_val_energy", "CREATE INDEX IF NOT EXISTS idx_val_energy ON tracks(valence, energy)"),
-    ]
-
-    for name, sql in indexes:
-        conn.execute(sql)
-        console.print(f"  [dim]✓ {name}[/dim]")
-
-    conn.commit()
-    conn.close()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=db_path.parent) as directory:
+        staging = Path(directory) / "catalog.db"
+        with closing(sqlite3.connect(staging)) as conn, conn:
+            conn.executescript("""
+                PRAGMA foreign_keys = ON;
+                CREATE TABLE tracks (
+                    track_id TEXT PRIMARY KEY NOT NULL,
+                    schema_version INTEGER NOT NULL DEFAULT 1,
+                    source TEXT NOT NULL,
+                    spotify_id TEXT UNIQUE,
+                    track_name TEXT NOT NULL,
+                    artist TEXT NOT NULL,
+                    track_genre TEXT NOT NULL,
+                    duration_ms INTEGER,
+                    valence REAL NOT NULL,
+                    energy REAL NOT NULL,
+                    tempo REAL NOT NULL,
+                    danceability REAL NOT NULL,
+                    acousticness REAL NOT NULL,
+                    instrumentalness REAL NOT NULL,
+                    popularity INTEGER NOT NULL
+                );
+                CREATE TABLE track_genres (
+                    track_id TEXT NOT NULL REFERENCES tracks(track_id),
+                    track_genre TEXT NOT NULL,
+                    PRIMARY KEY (track_id, track_genre)
+                ) WITHOUT ROWID;
+            """)
+            df.drop(columns="genres").to_sql("tracks", conn, if_exists="append", index=False)
+            conn.executemany(
+                "INSERT INTO track_genres (track_id, track_genre) VALUES (?, ?)",
+                ((key, genre) for key, genres in zip(df.track_id, df.genres) for genre in genres),
+            )
+            conn.executescript("""
+                CREATE INDEX idx_valence ON tracks(valence);
+                CREATE INDEX idx_energy ON tracks(energy);
+                CREATE INDEX idx_tempo ON tracks(tempo);
+                CREATE INDEX idx_genre ON tracks(track_genre);
+                CREATE INDEX idx_acousticness ON tracks(acousticness);
+                CREATE INDEX idx_danceability ON tracks(danceability);
+                CREATE INDEX idx_val_energy ON tracks(valence, energy);
+                CREATE INDEX idx_track_genres_genre ON track_genres(track_genre);
+            """)
+        # El enlace falla si otra importación creó el destino en el intervalo.
+        db_path.hardlink_to(staging)
 
     # Tamaño del archivo generado
     db_size_mb = db_path.stat().st_size / (1024 * 1024)
@@ -308,26 +305,27 @@ def verify_db(db_path: Path) -> bool:
             all_ok = False
 
     # 5. Géneros disponibles
-    cursor.execute("""
-        SELECT track_genre, COUNT(*) as cnt
-        FROM tracks
-        GROUP BY track_genre
-        ORDER BY cnt DESC
-        LIMIT 10
+    has_genres = cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='track_genres'"
+    ).fetchone()
+    genre_table = "track_genres" if has_genres else "tracks"
+    cursor.execute(f"""
+        SELECT track_genre, COUNT(*) as cnt FROM {genre_table}
+        GROUP BY track_genre ORDER BY cnt DESC LIMIT 10
     """)
     genres = cursor.fetchall()
-    console.print(f"\n[green]✓[/green] Top 10 géneros:")
+    console.print("\n[green]✓[/green] Top 10 géneros:")
     for genre, count in genres:
         console.print(f"  [dim]{genre}: {count:,}[/dim]")
 
     conn.close()
 
     if all_ok:
-        console.print(f"\n[bold green]✅ Base de datos lista para el agente.[/bold green]")
+        console.print("\n[bold green]✅ Base de datos lista para el agente.[/bold green]")
         console.print(f"   Path: [cyan]{db_path}[/cyan]\n")
     else:
-        console.print(f"\n[yellow]⚠️  Algunas queries retornan pocos resultados. "
-                      f"El agente podría tener dificultades en ciertas emociones.[/yellow]\n")
+        console.print("\n[yellow]⚠️  Algunas queries retornan pocos resultados. "
+                      "El agente podría tener dificultades en ciertas emociones.[/yellow]\n")
 
     return all_ok
 
@@ -350,7 +348,7 @@ def main():
         "--db",
         type=Path,
         default=DEFAULT_DB_PATH,
-        help=f"Path de la DB SQLite a generar (default: {DEFAULT_DB_PATH})"
+        help=f"Ruta nueva para importar o base existente para verificar (default: {DEFAULT_DB_PATH})"
     )
     parser.add_argument(
         "--verify-only",
@@ -368,7 +366,10 @@ def main():
     # Pipeline completo
     df = load_csv(args.csv)
     df = clean_dataframe(df)
-    load_to_sqlite(df, args.db)
+    try:
+        load_to_sqlite(df, args.db)
+    except (FileExistsError, ValueError) as exc:
+        parser.error(str(exc))
     verify_db(args.db)
 
 
