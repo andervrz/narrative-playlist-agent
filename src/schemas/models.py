@@ -274,6 +274,37 @@ class ArcPlan(BaseModel):
         return self
 
 
+class CatalogTrack(BaseModel):
+    """Grabación de catálogo, sin posición ni decisiones de la playlist."""
+
+    model_config = ConfigDict(
+        extra="forbid", strict=True, frozen=True, allow_inf_nan=False, str_strip_whitespace=True
+    )
+
+    schema_version: int = Field(ge=1, le=1)
+    source: Literal["dataset", "local"]
+    track_id: str = Field(pattern=r"^(spotify|local):[A-Za-z0-9_-]+$")
+    spotify_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9]{22}$")
+    track_name: str = Field(min_length=1)
+    artist: str = Field(min_length=1)
+    genre: str = Field(min_length=1)
+    duration_ms: int | None = Field(default=None, gt=0)
+    tempo: _BpmValue
+    valence: _UnitValue
+    energy: _UnitValue
+
+    @model_validator(mode="after")
+    def validate_source(self) -> "CatalogTrack":
+        if self.source == "dataset":
+            if self.spotify_id is None or self.track_id != f"spotify:{self.spotify_id}":
+                raise ValueError("El track_id del dataset debe ser spotify:<spotify_id>")
+            if self.duration_ms is None:
+                raise ValueError("Las pistas del dataset requieren duration_ms")
+        elif not self.track_id.startswith("local:"):
+            raise ValueError("Las pistas locales requieren un track_id local:<id>")
+        return self
+
+
 class QueryArgs(BaseModel):
     """
     Argumentos de query_song_database validados por Pydantic
