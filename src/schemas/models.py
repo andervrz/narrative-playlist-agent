@@ -4,8 +4,9 @@ Contratos de datos del sistema. Pydantic v2.
 Todo output del agente pasa por estos modelos antes de llegar al usuario.
 """
 
-from pydantic import BaseModel, Field, model_validator
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 # ─────────────────────────────────────────────
@@ -221,6 +222,57 @@ class PlaylistOutput(BaseModel):
 # ─────────────────────────────────────────────
 # CAPA 5: Models internos del agente
 # ─────────────────────────────────────────────
+
+_PLAN_CONFIG = ConfigDict(
+    extra="forbid", strict=True, allow_inf_nan=False, str_strip_whitespace=True
+)
+_UnitValue = Annotated[float, Field(ge=0, le=1)]
+_BpmValue = Annotated[float, Field(gt=0)]
+
+
+class _ArcPhase(BaseModel):
+    """Objetivos de una fase antes de seleccionar las canciones."""
+
+    model_config = _PLAN_CONFIG
+
+    label: str = Field(min_length=1)
+    count: int = Field(ge=1, le=20)
+    valence: list[_UnitValue] = Field(min_length=2, max_length=2)
+    energy: list[_UnitValue] = Field(min_length=2, max_length=2)
+    bpm: Optional[list[_BpmValue]] = Field(default=None, min_length=2, max_length=2)
+
+    @field_validator("valence", "energy", "bpm")
+    @classmethod
+    def validate_interval(cls, bounds: Optional[list[float]]) -> Optional[list[float]]:
+        if bounds is not None and bounds[0] > bounds[1]:
+            raise ValueError("El mínimo del intervalo no puede superar el máximo")
+        return bounds
+
+
+class ArcPlan(BaseModel):
+    """Plan narrativo ordenado, sin canciones ni estadísticas calculadas."""
+
+    model_config = _PLAN_CONFIG
+
+    schema_version: int = Field(ge=1, le=1)
+    total_tracks: int = Field(ge=1, le=20)
+    genres: list[Annotated[str, Field(min_length=1)]] = Field(default_factory=list)
+    phases: list[_ArcPhase] = Field(min_length=1, max_length=5)
+    intentional_jumps: list[Annotated[int, Field(ge=2)]] = Field(
+        default_factory=list,
+        description="Posiciones globales de destino de los saltos solicitados (2 a N).",
+    )
+
+    @model_validator(mode="after")
+    def validate_plan(self) -> "ArcPlan":
+        if sum(phase.count for phase in self.phases) != self.total_tracks:
+            raise ValueError("La suma de canciones por fase debe coincidir con total_tracks")
+        if any(position > self.total_tracks for position in self.intentional_jumps):
+            raise ValueError("intentional_jumps no puede superar total_tracks")
+        if len(set(self.intentional_jumps)) != len(self.intentional_jumps):
+            raise ValueError("intentional_jumps contiene posiciones duplicadas")
+        return self
+
 
 class QueryArgs(BaseModel):
     """

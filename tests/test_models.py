@@ -7,7 +7,7 @@ Ejecutar: python -m pytest tests/test_models.py -v
 import pytest
 from pydantic import ValidationError
 from src.schemas.models import (
-    Track, Phase, ArcStatistics, PlaylistOutput, QueryArgs, QueryResult
+    Track, Phase, ArcPlan, ArcStatistics, PlaylistOutput, QueryArgs, QueryResult
 )
 
 
@@ -261,6 +261,71 @@ class TestPlaylistOutput:
         summary = output.summary_for_cli()
         assert "De la tristeza a la alegría" in summary
         assert "Melancolía" in summary
+
+
+# ─────────────────────────────────────────────
+# Tests: ArcPlan
+# ─────────────────────────────────────────────
+
+class TestArcPlan:
+
+    @pytest.fixture
+    def plan(self):
+        return {
+            "schema_version": 1,
+            "total_tracks": 3,
+            "genres": ["rock"],
+            "phases": [
+                {"label": "Inicio", "count": 1, "valence": [0, 0.3], "energy": [0, 0.5]},
+                {"label": "Clímax", "count": 2, "valence": [0.5, 1],
+                 "energy": [0.8, 1], "bpm": [120, 140]},
+            ],
+            "intentional_jumps": [2, 3],
+        }
+
+    def test_json_round_trip(self, plan):
+        arc = ArcPlan.model_validate(plan)
+        assert arc.model_dump(mode="json", exclude_none=True) == plan
+        assert ArcPlan.model_validate_json(arc.model_dump_json()) == arc
+
+    @pytest.mark.parametrize("phase_count, tracks_per_phase", [(1, 1), (5, 4)])
+    def test_valid_limits(self, phase_count, tracks_per_phase):
+        phase = {"label": "Paz", "count": tracks_per_phase, "valence": [0.5, 0.5],
+                 "energy": [0, 1], "bpm": [90, 90]}
+        arc = ArcPlan(schema_version=1, total_tracks=phase_count * tracks_per_phase,
+                      phases=[phase] * phase_count)
+        assert arc.genres == []
+        assert arc.intentional_jumps == []
+
+    @pytest.mark.parametrize("changes", [
+        {"schema_version": 2}, {"schema_version": True}, {"total_tracks": "3"},
+        {"total_tracks": 0}, {"total_tracks": 4}, {"genres": ["  "]},
+        {"phases": []}, {"coherence": 1}, {"intentional_jumps": [1]},
+        {"intentional_jumps": [4]}, {"intentional_jumps": [2, 2]},
+        {"intentional_jumps": [2.5]},
+    ])
+    def test_invalid_plan(self, plan, changes):
+        with pytest.raises(ValidationError):
+            ArcPlan.model_validate({**plan, **changes})
+
+    @pytest.mark.parametrize("counts", [[1] * 6, [10, 11], [0, 3]])
+    def test_invalid_sizes_even_when_total_matches(self, plan, counts):
+        phases = [{**plan["phases"][0], "count": count} for count in counts]
+        with pytest.raises(ValidationError):
+            ArcPlan(schema_version=1, total_tracks=sum(counts), phases=phases)
+
+    @pytest.mark.parametrize("field, value", [
+        ("label", "  "), ("count", True), ("track_id", "inventado"),
+        ("valence", [-0.1, 0.5]), ("valence", [0.5, 0.2]), ("valence", [0.3]),
+        ("energy", [0, 1.1]), ("energy", [0.3, 0.1]), ("energy", [0, 0.5, 1]),
+        ("energy", [0, float("nan")]), ("energy", [0, "0.2"]),
+        ("bpm", [0, 90]), ("bpm", [120, 80]), ("bpm", [90, float("inf")]),
+    ])
+    def test_invalid_phase(self, plan, field, value):
+        plan["phases"][0][field] = value
+        with pytest.raises(ValidationError) as exc:
+            ArcPlan.model_validate(plan)
+        assert exc.value.errors()[0]["loc"][:3] == ("phases", 0, field)
 
 
 # ─────────────────────────────────────────────
