@@ -6,10 +6,15 @@ Ejecutar: python -m pytest tests/test_models.py -v
 
 import pytest
 from pydantic import ValidationError
-from src.schemas.models import (
-    Track, Phase, ArcPlan, ArcStatistics, PlaylistOutput, QueryArgs, QueryResult
-)
 
+from src.schemas.models import (
+    ArcPlan,
+    CatalogTrack,
+    Phase,
+    PlaylistOutput,
+    QueryArgs,
+    Track,
+)
 
 # ─────────────────────────────────────────────
 # Fixtures — datos de prueba reutilizables
@@ -326,6 +331,80 @@ class TestArcPlan:
         with pytest.raises(ValidationError) as exc:
             ArcPlan.model_validate(plan)
         assert exc.value.errors()[0]["loc"][:3] == ("phases", 0, field)
+
+
+# ─────────────────────────────────────────────
+# Tests: CatalogTrack
+# ─────────────────────────────────────────────
+
+class TestCatalogTrack:
+
+    @pytest.fixture
+    def recording(self):
+        return {
+            "schema_version": 1,
+            "source": "dataset",
+            "track_id": "spotify:5gRcv46AMTrosmTOqrOV3Q",
+            "spotify_id": "5gRcv46AMTrosmTOqrOV3Q",
+            "track_name": "Dumb",
+            "artist": "Nirvana",
+            "genre": "alt-rock",
+            "duration_ms": 151893,
+            "tempo": 113.589,
+            "valence": 0.876,
+            "energy": 0.395,
+        }
+
+    def test_json_round_trip(self, recording):
+        track = CatalogTrack.model_validate(recording)
+        assert CatalogTrack.model_validate_json(track.model_dump_json()).model_dump() == recording
+
+    def test_identity_distinguishes_versions_not_genres(self, recording):
+        studio = CatalogTrack(**recording)
+        alternative = CatalogTrack(**{**recording, "genre": "alternative"})
+        live = CatalogTrack(**{
+            **recording,
+            "track_id": "spotify:725QAOexNLmGZiFMN7U8pF",
+            "spotify_id": "725QAOexNLmGZiFMN7U8pF",
+            "genre": "grunge",
+            "duration_ms": 172933,
+            "tempo": 109.449,
+            "valence": 0.673,
+            "energy": 0.542,
+        })
+        assert studio.track_id == alternative.track_id
+        assert studio.track_id != live.track_id
+
+    def test_local_without_external_metadata(self, recording):
+        recording.update(source="local", track_id="local:47", valence=0, energy=1)
+        del recording["spotify_id"], recording["duration_ms"]
+        track = CatalogTrack(**recording)
+        assert track.spotify_id is None
+        assert track.duration_ms is None
+        with pytest.raises(ValidationError):
+            track.track_id = "local:48"
+
+    @pytest.mark.parametrize("field", ["spotify_id", "duration_ms"])
+    def test_dataset_requires_metadata(self, recording, field):
+        del recording[field]
+        with pytest.raises(ValidationError, match=field):
+            CatalogTrack(**recording)
+
+    @pytest.mark.parametrize("changes", [
+        {"schema_version": 2}, {"source": "unknown"}, {"source": "local"},
+        {"source": "local", "track_id": "local:"},
+        {"track_id": "track_000001"}, {"track_id": "local:47"},
+        {"spotify_id": "725QAOexNLmGZiFMN7U8pF"},
+        {"spotify_id": "invalid", "track_id": "spotify:invalid"},
+        {"track_name": " "}, {"artist": ""}, {"genre": "\t"},
+        {"duration_ms": 0}, {"duration_ms": 1.5}, {"duration_ms": True},
+        {"tempo": 0}, {"tempo": float("inf")}, {"tempo": "113.589"},
+        {"valence": -0.1}, {"valence": float("nan")}, {"energy": 1.1},
+        {"position": 1},
+    ])
+    def test_invalid_recording(self, recording, changes):
+        with pytest.raises(ValidationError):
+            CatalogTrack.model_validate({**recording, **changes})
 
 
 # ─────────────────────────────────────────────
